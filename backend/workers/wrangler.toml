@@ -1,0 +1,19 @@
+name = "park-whisper-worker"
+main = "src/index.ts"
+compatibility_date = "2023-12-01"
+
+# CRON Triggers for proactive nudges
+[triggers]
+crons = [
+  # ADR morning pulses (5:55 AM and 6:00 AM ET = 10:55 and 11:00 UTC)
+  "55 10 * * *",
+  "0 11 * * *",
+  # LL window checks every 15 minutes from 8 AM to 10 PM ET (13:00-03:00 UTC next day)
+  "*/15 13-23 * * *",
+  "*/15 0-3 * * *"
+]
+
+# Environment variables (for local dev, use .dev.vars file)
+[vars]
+SUPABASE_URL = "https://your-project.supabase.co"
+SUPABASE_ANON_KEY = "your-anon-key"
