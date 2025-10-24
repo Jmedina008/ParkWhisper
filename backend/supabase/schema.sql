@@ -91,6 +91,32 @@ CREATE TABLE IF NOT EXISTS reporters (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Wait times table (scraped real-time data from parks)
+CREATE TYPE attraction_status AS ENUM ('Operating', 'Closed', 'Down', 'Unknown');
+
+CREATE TABLE IF NOT EXISTS wait_times (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  attraction_name TEXT NOT NULL,
+  park TEXT NOT NULL,
+  wait_minutes INTEGER,
+  status attraction_status DEFAULT 'Unknown',
+  timestamp TIMESTAMPTZ DEFAULT NOW(),
+  source TEXT DEFAULT 'queue-times', -- 'queue-times', 'disney-api', 'touring-plans'
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Dining availability snapshots (scraped reservation data)
+CREATE TABLE IF NOT EXISTS dining_availability (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  restaurant_name TEXT NOT NULL,
+  date DATE NOT NULL,
+  time TIME NOT NULL,
+  party_size INTEGER NOT NULL,
+  available BOOLEAN NOT NULL,
+  checked_at TIMESTAMPTZ DEFAULT NOW(),
+  source TEXT DEFAULT 'disney-api' -- 'disney-api', 'mouse-dining', etc.
+);
+
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_trips_user_id ON trips(user_id);
 CREATE INDEX IF NOT EXISTS idx_targets_trip_id ON targets(trip_id);
@@ -98,3 +124,5 @@ CREATE INDEX IF NOT EXISTS idx_nudges_trip_id ON nudges(trip_id);
 CREATE INDEX IF NOT EXISTS idx_sightings_restaurant_date ON sightings(restaurant, for_date, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reporters_user_id ON reporters(user_id);
 CREATE INDEX IF NOT EXISTS idx_catalogs_type ON catalogs(type);
+CREATE INDEX IF NOT EXISTS idx_wait_times_attraction ON wait_times(attraction_name, park, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_dining_avail ON dining_availability(restaurant_name, date, checked_at DESC);

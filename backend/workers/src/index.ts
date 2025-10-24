@@ -4,6 +4,8 @@
  */
 
 import { Router, error, json } from 'itty-router';
+import { fetchAllWaitTimes, getWaitTimeForAttraction, findLowWaitAttractions } from './scrapers/wait-times';
+import { checkDiningAvailability, hasAvailability, checkMultipleRestaurants } from './scrapers/dining';
 
 // Types
 type Confidence = 'Low' | 'Medium' | 'High';
@@ -29,9 +31,8 @@ interface PredictorResult {
 }
 
 // In-memory storage for dev (throttling & cooldown)
-const throttleStore = new Map<string, number>(); // user_id -> count today
+const throttleStore = new Map<string, { count: number; date: string }>(); // user_id -> {count, date}
 const cooldownStore = new Map<string, number>(); // "user_id:kind" -> timestamp
-const lastResetDate = new Date().toDateString();
 
 // Helper: CORS headers
 const corsHeaders = {
@@ -47,26 +48,29 @@ const jsonResponse = (data: any, status = 200) =>
     headers: { 'Content-Type': 'application/json', ...corsHeaders },
   });
 
-// Helper: Reset throttle daily
-const resetThrottleIfNeeded = () => {
-  const today = new Date().toDateString();
-  if (today !== lastResetDate) {
-    throttleStore.clear();
-  }
-};
-
 // Helper: Check throttle (max 4 nudges/day/user)
 const canSendNudge = (userId: string): boolean => {
-  resetThrottleIfNeeded();
-  const count = throttleStore.get(userId) || 0;
-  return count < 4;
+  const today = new Date().toDateString();
+  const entry = throttleStore.get(userId);
+  
+  // Reset if it's a new day
+  if (!entry || entry.date !== today) {
+    return true;
+  }
+  
+  return entry.count < 4;
 };
 
 // Helper: Increment throttle
 const incrementThrottle = (userId: string) => {
-  resetThrottleIfNeeded();
-  const count = throttleStore.get(userId) || 0;
-  throttleStore.set(userId, count + 1);
+  const today = new Date().toDateString();
+  const entry = throttleStore.get(userId);
+  
+  if (!entry || entry.date !== today) {
+    throttleStore.set(userId, { count: 1, date: today });
+  } else {
+    throttleStore.set(userId, { count: entry.count + 1, date: today });
+  }
 };
 
 // Helper: Check miss cooldown (45 minutes)
@@ -83,31 +87,45 @@ const setMissCooldown = (userId: string, kind: string) => {
   cooldownStore.set(key, Date.now() + 45 * 60 * 1000); // 45 minutes
 };
 
-// Helper: Get current ET hour
-const getETHour = (): number => {
-  const now = new Date();
-  const etOffset = -5; // EST (adjust for DST if needed)
-  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const etTime = new Date(utc + 3600000 * etOffset);
-  return etTime.getHours();
+// Helper: Check if date is in DST (second Sunday of March to first Sunday of November)
+const isDST = (date: Date): boolean => {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  
+  // DST is roughly March-November
+  if (month < 2 || month > 10) return false;
+  if (month > 2 && month < 10) return true;
+  
+  // For March and November, need to check specific Sundays
+  const day = date.getDate();
+  const dayOfWeek = date.getDay();
+  
+  if (month === 2) {
+    // Second Sunday of March
+    const secondSunday = 14 - ((new Date(year, 2, 1).getDay() + 6) % 7);
+    return day >= secondSunday;
+  }
+  
+  // First Sunday of November
+  const firstSunday = 7 - ((new Date(year, 10, 1).getDay() + 6) % 7);
+  return day < firstSunday;
 };
 
-// Helper: Get current ET minutes
-const getETMinutes = (): number => {
+// Helper: Get current ET time (handles DST)
+const getETTime = (): { hour: number; minute: number } => {
   const now = new Date();
-  const etOffset = -5;
+  const etOffset = isDST(now) ? -4 : -5; // EDT (-4) or EST (-5)
   const utc = now.getTime() + now.getTimezoneOffset() * 60000;
   const etTime = new Date(utc + 3600000 * etOffset);
-  return etTime.getMinutes();
+  return { hour: etTime.getHours(), minute: etTime.getMinutes() };
 };
 
 /**
  * ADR Predictor
  * Heuristics for dining reservation drops
  */
-const adrPredictor = (targets: Target[], mode: Mode): PredictorResult | null => {
-  const hour = getETHour();
-  const minute = getETMinutes();
+const adrPredictor = (targets: Target[], mode: Mode, etTime?: { hour: number; minute: number }): PredictorResult | null => {
+  const { hour, minute } = etTime || getETTime();
 
   // Morning pulse (5:55-6:15 AM ET) - High confidence
   if (hour === 5 && minute >= 55) {
@@ -148,9 +166,8 @@ const adrPredictor = (targets: Target[], mode: Mode): PredictorResult | null => 
  * Lightning Lane Predictor
  * Heuristics for LL modify/swap windows
  */
-const llPredictor = (targets: Target[], mode: Mode): PredictorResult | null => {
-  const hour = getETHour();
-  const minute = getETMinutes();
+const llPredictor = (targets: Target[], mode: Mode, etTime?: { hour: number; minute: number }): PredictorResult | null => {
+  const { hour, minute } = etTime || getETTime();
 
   // Top-of-hour and half-hour windows (Medium confidence)
   if (minute >= 55 || minute <= 5 || (minute >= 25 && minute <= 35)) {
@@ -228,19 +245,81 @@ router.post('/v1/register-push', async (req) => {
 
 // POST /v1/trips
 router.post('/v1/trips', async (req) => {
-  const { user_id, start_date, end_date, parks, party } = await req.json();
-  // In production: INSERT into trips table via Supabase
-  // For MVP, return mock trip_id
-  const trip_id = `trip_${Date.now()}`;
-  return jsonResponse({ trip_id, user_id, start_date, end_date, parks, party });
+  try {
+    const { user_id, start_date, end_date, parks, party } = await req.json();
+    
+    // Input validation
+    if (!user_id || !start_date || !end_date) {
+      return jsonResponse({ error: 'Missing required fields: user_id, start_date, end_date' }, 400);
+    }
+    
+    const startDate = new Date(start_date);
+    const endDate = new Date(end_date);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    
+    if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
+      return jsonResponse({ error: 'Invalid date format' }, 400);
+    }
+    
+    if (startDate < today) {
+      return jsonResponse({ error: 'Start date cannot be in the past' }, 400);
+    }
+    
+    if (endDate < startDate) {
+      return jsonResponse({ error: 'End date must be after start date' }, 400);
+    }
+    
+    if (!Array.isArray(parks) || parks.length === 0) {
+      return jsonResponse({ error: 'Must specify at least one park' }, 400);
+    }
+    
+    // In production: INSERT into trips table via Supabase
+    // For MVP, return mock trip_id
+    const trip_id = `trip_${Date.now()}`;
+    return jsonResponse({ trip_id, user_id, start_date, end_date, parks, party });
+  } catch (err) {
+    return jsonResponse({ error: 'Invalid request body' }, 400);
+  }
 });
 
 // POST /v1/targets
 router.post('/v1/targets', async (req) => {
-  const { trip_id, targets } = await req.json();
-  // In production: upsert targets table (max 3 dining + 3 rides)
-  // For MVP, acknowledge
-  return jsonResponse({ success: true, trip_id, count: targets.length });
+  try {
+    const { trip_id, targets } = await req.json();
+    
+    // Input validation
+    if (!trip_id || !Array.isArray(targets)) {
+      return jsonResponse({ error: 'Missing required fields: trip_id, targets (array)' }, 400);
+    }
+    
+    const diningTargets = targets.filter(t => t.type === 'dining');
+    const rideTargets = targets.filter(t => t.type === 'ride');
+    
+    if (diningTargets.length > 3) {
+      return jsonResponse({ error: 'Maximum 3 dining targets allowed' }, 400);
+    }
+    
+    if (rideTargets.length > 3) {
+      return jsonResponse({ error: 'Maximum 3 ride targets allowed' }, 400);
+    }
+    
+    // Validate each target has required fields
+    for (const target of targets) {
+      if (!target.name || !target.type || !target.priority) {
+        return jsonResponse({ error: 'Each target must have name, type, and priority' }, 400);
+      }
+      if (!['dining', 'ride'].includes(target.type)) {
+        return jsonResponse({ error: 'Target type must be "dining" or "ride"' }, 400);
+      }
+    }
+    
+    // In production: upsert targets table (max 3 dining + 3 rides)
+    // For MVP, acknowledge
+    return jsonResponse({ success: true, trip_id, count: targets.length });
+  } catch (err) {
+    return jsonResponse({ error: 'Invalid request body' }, 400);
+  }
 });
 
 // GET /v1/next3
@@ -249,12 +328,11 @@ router.get('/v1/next3', async (req) => {
   const tripId = url.searchParams.get('trip_id');
   
   // Generate next 3 recommended actions
-  const now = new Date();
-  const etHour = getETHour();
+  const { hour, minute } = getETTime();
   const next3 = [
-    `${etHour}:${String(getETMinutes() + 5).padStart(2, '0')} — Check dining pulse`,
-    `${etHour}:${String(getETMinutes() + 20).padStart(2, '0')} — Review LL windows`,
-    `${etHour + 1}:00 — Top-of-hour LL check`,
+    `${hour}:${String(minute + 5).padStart(2, '0')} — Check dining pulse`,
+    `${hour}:${String(minute + 20).padStart(2, '0')} — Review LL windows`,
+    `${hour + 1}:00 — Top-of-hour LL check`,
   ];
 
   return jsonResponse({ trip_id: tripId, next3 });
@@ -354,26 +432,221 @@ router.post('/v1/nudges/ack', async (req) => {
   return jsonResponse({ success: true, nudge_id, outcome });
 });
 
+// ========== REAL-TIME DATA ENDPOINTS ==========
+
+// GET /v1/wait-times/all - Fetch all wait times from all parks
+router.get('/v1/wait-times/all', async (req) => {
+  const result = await fetchAllWaitTimes();
+  
+  if (!result.success) {
+    return jsonResponse({ error: result.error }, 500);
+  }
+  
+  return jsonResponse({
+    waitTimes: result.data,
+    source: result.source,
+    count: result.data?.length || 0,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// GET /v1/wait-times/park/:parkName - Fetch wait times for specific park
+router.get('/v1/wait-times/park/:parkName', async (req) => {
+  const { parkName } = req.params as { parkName: string };
+  const result = await fetchAllWaitTimes();
+  
+  if (!result.success || !result.data) {
+    return jsonResponse({ error: result.error || 'Failed to fetch wait times' }, 500);
+  }
+  
+  const parkWaitTimes = result.data.filter(wt => wt.park === parkName);
+  
+  if (parkWaitTimes.length === 0) {
+    return jsonResponse({ error: `No data found for park: ${parkName}` }, 404);
+  }
+  
+  return jsonResponse({
+    park: parkName,
+    waitTimes: parkWaitTimes,
+    count: parkWaitTimes.length,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// GET /v1/wait-times/attraction - Get wait time for specific attraction
+router.get('/v1/wait-times/attraction', async (req) => {
+  const url = new URL(req.url);
+  const attractionName = url.searchParams.get('name');
+  const parkName = url.searchParams.get('park');
+  
+  if (!attractionName || !parkName) {
+    return jsonResponse({ error: 'Missing required parameters: name, park' }, 400);
+  }
+  
+  const result = await getWaitTimeForAttraction(attractionName, parkName);
+  
+  if (!result.success) {
+    return jsonResponse({ error: result.error }, 404);
+  }
+  
+  return jsonResponse({
+    attraction: result.data,
+    source: result.source,
+  });
+});
+
+// GET /v1/wait-times/low - Find low-wait attractions
+router.get('/v1/wait-times/low', async (req) => {
+  const url = new URL(req.url);
+  const parkName = url.searchParams.get('park');
+  const maxWait = parseInt(url.searchParams.get('maxWait') || '30');
+  
+  if (!parkName) {
+    return jsonResponse({ error: 'Missing required parameter: park' }, 400);
+  }
+  
+  const result = await findLowWaitAttractions(parkName, maxWait);
+  
+  if (!result.success) {
+    return jsonResponse({ error: result.error }, 500);
+  }
+  
+  return jsonResponse({
+    park: parkName,
+    maxWaitMinutes: maxWait,
+    attractions: result.data,
+    count: result.data?.length || 0,
+  });
+});
+
+// GET /v1/dining/check - Check dining availability for a restaurant
+router.get('/v1/dining/check', async (req) => {
+  const url = new URL(req.url);
+  const restaurant = url.searchParams.get('restaurant');
+  const date = url.searchParams.get('date');
+  const partySize = parseInt(url.searchParams.get('partySize') || '4');
+  
+  if (!restaurant || !date) {
+    return jsonResponse({ error: 'Missing required parameters: restaurant, date' }, 400);
+  }
+  
+  try {
+    const targetDate = new Date(date);
+    const result = await checkDiningAvailability(restaurant, targetDate, partySize);
+    
+    if (!result.success) {
+      return jsonResponse({ error: result.error }, result.cached ? 429 : 500);
+    }
+    
+    return jsonResponse({
+      restaurant,
+      date,
+      partySize,
+      availabilities: result.data,
+      source: result.source,
+    });
+  } catch (err) {
+    return jsonResponse({ error: 'Invalid date format' }, 400);
+  }
+});
+
+// GET /v1/dining/available - Quick check if restaurant has any availability
+router.get('/v1/dining/available', async (req) => {
+  const url = new URL(req.url);
+  const restaurant = url.searchParams.get('restaurant');
+  const date = url.searchParams.get('date');
+  const partySize = parseInt(url.searchParams.get('partySize') || '4');
+  
+  if (!restaurant || !date) {
+    return jsonResponse({ error: 'Missing required parameters: restaurant, date' }, 400);
+  }
+  
+  try {
+    const targetDate = new Date(date);
+    const result = await hasAvailability(restaurant, targetDate, partySize);
+    
+    if (!result.success) {
+      return jsonResponse({ error: result.error }, result.cached ? 429 : 500);
+    }
+    
+    return jsonResponse({
+      restaurant,
+      date,
+      partySize,
+      available: result.data,
+      source: result.source,
+    });
+  } catch (err) {
+    return jsonResponse({ error: 'Invalid date format' }, 400);
+  }
+});
+
 // Scheduled CRON handler
 const handleScheduled = async (event: ScheduledEvent, env: any, ctx: ExecutionContext) => {
-  const cronTime = new Date(event.scheduledTime);
-  const hour = cronTime.getUTCHours();
-  const minute = cronTime.getUTCMinutes();
+  try {
+    const cronTime = new Date(event.scheduledTime);
+    const hour = cronTime.getUTCHours();
+    const minute = cronTime.getUTCMinutes();
 
-  console.log(`CRON triggered at ${hour}:${minute} UTC`);
+    console.log(`CRON triggered at ${hour}:${minute} UTC`);
 
-  // ADR morning pulses (10:55 and 11:00 UTC = 5:55 and 6:00 AM ET)
-  if ((hour === 10 && minute === 55) || (hour === 11 && minute === 0)) {
-    console.log('ADR morning pulse - processing eligible trips');
-    // In production: query active trips, check throttle, send Expo pushes
-    return;
-  }
+    // Wait times refresh (every 10 minutes)
+    if (minute % 10 === 0) {
+      console.log('Fetching wait times for all parks');
+      ctx.waitUntil(
+        fetchAllWaitTimes().then(result => {
+          if (result.success && result.data) {
+            console.log(`Fetched ${result.data.length} wait times from ${result.source}`);
+            // In production: Store in Supabase wait_times table
+            // await supabase.from('wait_times').insert(result.data)
+          } else {
+            console.error('Failed to fetch wait times:', result.error);
+          }
+        })
+      );
+    }
 
-  // LL window checks (every 15m from 13:00-03:00 UTC)
-  if (minute % 15 === 0) {
-    console.log('LL window check - processing eligible trips');
-    // In production: query active trips, check throttle, send Expo pushes
-    return;
+    // ADR morning pulses (10:55 and 11:00 UTC = 5:55 and 6:00 AM EST, 9:55 and 10:00 AM EDT)
+    // Note: UTC times stay the same, but ET changes with DST
+    if ((hour === 10 && minute === 55) || (hour === 11 && minute === 0)) {
+      console.log('ADR morning pulse - processing eligible trips');
+      // In production:
+      // 1. Query active trips from database
+      // 2. For each trip, check user's dining targets
+      // 3. Check dining availability for each target (if endpoint configured)
+      // 4. Check throttle (max 4 nudges/day/user)
+      // 5. Send Expo push notifications for verified openings
+      // 6. Use staggering to avoid spike: batch by user_id hash
+      return;
+    }
+
+    // LL window checks (every 15m from 13:00-03:00 UTC)
+    if (minute % 15 === 0) {
+      console.log('LL window check - processing eligible trips');
+      // In production:
+      // 1. Query active trips from database
+      // 2. For each trip, check user's ride targets
+      // 3. Fetch current wait times for target rides
+      // 4. Compare to historical averages
+      // 5. Send alerts if wait times are unusually low
+      // 6. Use staggering to avoid spike: batch by user_id hash
+      return;
+    }
+
+    // Dining availability checks (every 5 minutes during peak hours)
+    if (minute % 5 === 0 && hour >= 10 && hour <= 23) {
+      console.log('Checking dining availability for active targets');
+      // In production:
+      // 1. Query all active dining targets across all trips
+      // 2. Check availability for each restaurant (if endpoint configured)
+      // 3. Compare to previous check
+      // 4. Send alerts if new availability detected
+      // 5. Store results in dining_availability table
+      return;
+    }
+  } catch (err) {
+    console.error('CRON handler error:', err);
+    // Don't throw - let other CRONs continue
   }
 };
 

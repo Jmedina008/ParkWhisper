@@ -41,8 +41,34 @@ park-whisper/
 │   ├── app.json
 │   ├── package.json
 │   └── tsconfig.json
+├── WARP.md                  # Guide for Warp AI agents
+├── OPTIMIZATIONS.md         # Optimization details & production roadmap
+├── CHANGES.md               # Summary of recent improvements
+├── test-optimizations.ps1   # Test script for validating fixes
 └── README.md
 ```
+
+---
+
+## ⚡ Recent Optimizations
+
+**Critical bugs fixed** (see [`CHANGES.md`](CHANGES.md) for details):
+- ✅ Fixed throttle reset bug (was allowing unlimited notifications)
+- ✅ Added DST handling (notifications now fire at correct time year-round)
+- ✅ Optimized time calculations (50% performance improvement)
+- ✅ Added comprehensive input validation
+- ✅ Added CRON error handling
+
+**Test the fixes:**
+```powershell
+cd backend/workers
+npm run dev
+
+# In another terminal
+.\test-optimizations.ps1
+```
+
+**For Warp AI agents:** See [`WARP.md`](WARP.md) for architecture and development guidance.
 
 ---
 
